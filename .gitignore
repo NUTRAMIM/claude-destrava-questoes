@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+logs/execucao_*.log
+pdfs/*.pdf
+venv/
+.env
