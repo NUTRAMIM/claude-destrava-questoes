@@ -29,12 +29,25 @@ API_TIMEOUT      = 300    # segundos por chamada (5 min para respostas grandes)
 MAX_RETRIES      = 3      # máximo de tentativas em caso de erro
 RETRY_BASE_DELAY = 2.0    # segundos de espera base para backoff exponencial
 
-# ─── Processamento de PDF ──────────────────────────────────────────────────────
+# ─── Processamento de PDF (modo texto) ────────────────────────────────────────
 # Limite de caracteres por bloco (PDFs muito grandes são divididos)
 MAX_CHARS_POR_BLOCO = 100_000
 
 # Número de páginas por bloco (usado em conjunto com MAX_CHARS_POR_BLOCO)
 PAGINAS_POR_BLOCO = 30
+
+# ─── Processamento de PDF (modo visão — PDFs escaneados) ──────────────────────
+# Número mínimo de caracteres por página para considerar o PDF como texto digital.
+# Abaixo disso, o script usa modo visão (imagens enviadas ao Claude).
+MIN_CHARS_POR_PAGINA = 50
+
+# Resolução das imagens geradas (DPI). 150 é suficiente para leitura de texto.
+# Aumente para 200 se o OCR do Claude errar em textos pequenos.
+DPI_VISAO = 150
+
+# Páginas por bloco no modo visão. Mantenha entre 5 e 10 para evitar
+# atingir o limite de tamanho de requisição da API.
+PAGINAS_POR_BLOCO_VISAO = 8
 
 # ─── Preços para estimativa de custo (USD por 1 milhão de tokens) ──────────────
 PRECOS = {

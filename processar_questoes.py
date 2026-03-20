@@ -5,6 +5,10 @@ Automatizador de Questões de Vestibular
 Extrai questões de PDFs usando a API do Claude (Anthropic) e gera
 arquivos .sql com INSERTs prontos para revisão e execução no Supabase.
 
+Suporta dois modos:
+  - Texto : para PDFs com texto digital selecionável (pdfplumber / PyMuPDF)
+  - Visão : para PDFs escaneados (páginas convertidas em imagem → Claude Vision)
+
 Uso:
     python processar_questoes.py [--modelo sonnet|haiku] [--pdf arquivo.pdf]
 """
@@ -12,6 +16,7 @@ Uso:
 import re
 import sys
 import time
+import base64
 import logging
 import argparse
 import textwrap
@@ -136,7 +141,7 @@ def extrair_texto_pdf(caminho_pdf: Path) -> list[tuple[int, str]]:
             ) from e_mupdf
 
 
-# ─── Divisão em blocos ────────────────────────────────────────────────────────
+# ─── Divisão em blocos (modo texto) ──────────────────────────────────────────
 
 def dividir_em_blocos(paginas: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
     """
@@ -169,6 +174,32 @@ def dividir_em_blocos(paginas: list[tuple[int, str]]) -> list[list[tuple[int, st
         blocos.append(bloco_atual)
 
     return blocos
+
+
+# ─── Modo visão: conversão e divisão em blocos ────────────────────────────────
+
+def converter_paginas_para_imagens(caminho_pdf: Path) -> list[tuple[int, bytes]]:
+    """
+    Converte cada página do PDF em PNG usando PyMuPDF.
+    Retorna lista de (número_página, bytes_png).
+    """
+    import fitz
+    doc = fitz.open(str(caminho_pdf))
+    mat = fitz.Matrix(config.DPI_VISAO / 72, config.DPI_VISAO / 72)
+    imagens: list[tuple[int, bytes]] = []
+    for i, pagina in enumerate(doc, start=1):
+        pix = pagina.get_pixmap(matrix=mat, colorspace=fitz.csRGB)
+        imagens.append((i, pix.tobytes("png")))
+    doc.close()
+    return imagens
+
+
+def dividir_imagens_em_blocos(
+    imagens: list[tuple[int, bytes]],
+) -> list[list[tuple[int, bytes]]]:
+    """Divide a lista de imagens em blocos de PAGINAS_POR_BLOCO_VISAO páginas."""
+    tamanho = config.PAGINAS_POR_BLOCO_VISAO
+    return [imagens[i:i + tamanho] for i in range(0, len(imagens), tamanho)]
 
 
 # ─── API do Claude ────────────────────────────────────────────────────────────
@@ -296,6 +327,120 @@ def chamar_api_claude(
 
         except Exception as e:
             resultado.erros.append(f"Erro inesperado na API: {e}")
+            return resultado
+
+    return resultado
+
+
+# ─── API do Claude — modo visão ───────────────────────────────────────────────
+
+def chamar_api_claude_visao(
+    client_anthropic: anthropic.Anthropic,
+    imagens: list[tuple[int, bytes]],
+    prompt_sistema: str,
+    modelo: str,
+) -> ResultadoBloco:
+    """
+    Envia páginas como imagens PNG para a API do Claude (vision).
+    Usado quando o PDF é escaneado e não contém texto digital.
+    """
+    resultado = ResultadoBloco()
+
+    # Monta o conteúdo: cada página vira um bloco de texto + imagem
+    content: list[dict] = []
+    for num, png_bytes in imagens:
+        content.append({"type": "text", "text": f"[PÁGINA {num}]"})
+        content.append({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": base64.standard_b64encode(png_bytes).decode("utf-8"),
+            },
+        })
+    content.append({
+        "type": "text",
+        "text": (
+            "Acima estão as páginas do PDF de questões de vestibular. "
+            "Processe-as conforme as instruções e gere os SQLs correspondentes."
+        ),
+    })
+
+    for tentativa in range(1, config.MAX_RETRIES + 1):
+        try:
+            with client_anthropic.messages.stream(
+                model=modelo,
+                max_tokens=config.MAX_TOKENS,
+                system=[
+                    {
+                        "type": "text",
+                        "text": prompt_sistema,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                messages=[{"role": "user", "content": content}],
+            ) as stream:
+                resposta = stream.get_final_message()
+
+            uso = resposta.usage
+            resultado.tokens_input       = uso.input_tokens
+            resultado.tokens_output      = uso.output_tokens
+            resultado.tokens_cache_write = getattr(uso, "cache_creation_input_tokens", 0) or 0
+            resultado.tokens_cache_read  = getattr(uso, "cache_read_input_tokens",     0) or 0
+            resultado.custo_usd = calcular_custo(
+                modelo,
+                resultado.tokens_input,
+                resultado.tokens_output,
+                resultado.tokens_cache_write,
+                resultado.tokens_cache_read,
+            )
+
+            for bloco in resposta.content:
+                if bloco.type == "text":
+                    resultado.sql_gerado = bloco.text
+                    break
+
+            return resultado
+
+        except anthropic.RateLimitError as e:
+            retry_after = int(getattr(e.response, "headers", {}).get("retry-after", config.RETRY_BASE_DELAY * (2 ** tentativa)))
+            logger.warning("Rate limit (tentativa %d/%d). Aguardando %ds...", tentativa, config.MAX_RETRIES, retry_after)
+            if tentativa < config.MAX_RETRIES:
+                time.sleep(retry_after)
+            else:
+                resultado.erros.append(f"Rate limit persistente após {config.MAX_RETRIES} tentativas: {e}")
+                return resultado
+
+        except anthropic.APIStatusError as e:
+            if e.status_code >= 500:
+                delay = config.RETRY_BASE_DELAY * (2 ** (tentativa - 1))
+                logger.warning(
+                    "Erro de servidor %d (tentativa %d/%d). Aguardando %.1fs...",
+                    e.status_code, tentativa, config.MAX_RETRIES, delay,
+                )
+                if tentativa < config.MAX_RETRIES:
+                    time.sleep(delay)
+                else:
+                    resultado.erros.append(f"Erro de servidor persistente ({e.status_code}): {e.message}")
+                    return resultado
+            else:
+                resultado.erros.append(f"Erro da API ({e.status_code}): {e.message}")
+                return resultado
+
+        except anthropic.APIConnectionError as e:
+            delay = config.RETRY_BASE_DELAY * (2 ** (tentativa - 1))
+            logger.warning(
+                "Erro de conexão (tentativa %d/%d). Aguardando %.1fs...",
+                tentativa, config.MAX_RETRIES, delay,
+            )
+            if tentativa < config.MAX_RETRIES:
+                time.sleep(delay)
+            else:
+                resultado.erros.append(f"Erro de conexão persistente: {e}")
+                return resultado
+
+        except Exception as e:
+            resultado.erros.append(f"Erro inesperado na API (visão): {e}")
             return resultado
 
     return resultado
@@ -443,16 +588,39 @@ def processar_pdf(
     logger.info("  Páginas extraídas : %d", resultado.paginas)
     logger.info("  Total de caracteres: %d", total_chars)
 
-    # 2. Divide em blocos se necessário
-    blocos = dividir_em_blocos(paginas)
-    resultado.blocos = len(blocos)
-    if resultado.blocos > 1:
-        logger.info("  PDF dividido em %d blocos para processamento.", resultado.blocos)
+    # 2. Detecta modo: texto ou visão
+    media_chars = total_chars / max(len(paginas), 1)
+    usar_visao = media_chars < config.MIN_CHARS_POR_PAGINA
+
+    if usar_visao:
+        logger.info(
+            "  PDF escaneado detectado (média %.0f chars/página < %d). "
+            "Usando modo visão (imagens).",
+            media_chars, config.MIN_CHARS_POR_PAGINA,
+        )
+        try:
+            imagens = converter_paginas_para_imagens(caminho_pdf)
+        except Exception as e:
+            resultado.erros.append(f"Falha ao converter PDF em imagens: {e}")
+            logger.error("  Falha ao converter PDF em imagens: %s", e)
+            return resultado
+
+        blocos_visao = dividir_imagens_em_blocos(imagens)
+        resultado.blocos = len(blocos_visao)
+        if resultado.blocos > 1:
+            logger.info("  PDF dividido em %d blocos de imagem.", resultado.blocos)
+    else:
+        # 3a. Divide em blocos de texto se necessário
+        blocos = dividir_em_blocos(paginas)
+        resultado.blocos = len(blocos)
+        if resultado.blocos > 1:
+            logger.info("  PDF dividido em %d blocos para processamento.", resultado.blocos)
 
     config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     # 3. Processa cada bloco
-    for idx_bloco, bloco in enumerate(blocos, start=1):
+    iterador_blocos = blocos_visao if usar_visao else blocos
+    for idx_bloco, bloco in enumerate(iterador_blocos, start=1):
         pagina_ini = bloco[0][0]
         pagina_fim = bloco[-1][0]
         sufixo = f"_parte{idx_bloco}" if resultado.blocos > 1 else ""
@@ -461,11 +629,13 @@ def processar_pdf(
 
         logger.info("  Bloco %d/%d (pgs %d–%d)...", idx_bloco, resultado.blocos, pagina_ini, pagina_fim)
 
-        texto_bloco = "\n\n".join(
-            f"[PÁGINA {num}]\n{texto}" for num, texto in bloco
-        )
-
-        res_bloco = chamar_api_claude(client_anthropic, texto_bloco, prompt_sistema, modelo)
+        if usar_visao:
+            res_bloco = chamar_api_claude_visao(client_anthropic, bloco, prompt_sistema, modelo)
+        else:
+            texto_bloco = "\n\n".join(
+                f"[PÁGINA {num}]\n{texto}" for num, texto in bloco
+            )
+            res_bloco = chamar_api_claude(client_anthropic, texto_bloco, prompt_sistema, modelo)
 
         # Acumula métricas
         resultado.tokens_input_total       += res_bloco.tokens_input
@@ -510,12 +680,13 @@ def processar_pdf(
                 logger.warning("    • %s", av)
 
         # Salva SQL
+        modo_str = "visão (imagem)" if usar_visao else "texto"
         cabecalho = (
             f"-- Gerado por automatizador-questoes em {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"-- PDF: {caminho_pdf.name}  |  Bloco: {idx_bloco}/{resultado.blocos}"
             f"  |  Páginas: {pagina_ini}–{pagina_fim}\n"
             f"-- Questões geradas: {geradas}  |  Descartadas: {descartadas}\n"
-            f"-- Modelo: {modelo}\n"
+            f"-- Modelo: {modelo}  |  Modo: {modo_str}\n"
             f"-- REVISE ANTES DE EXECUTAR NO SUPABASE\n\n"
         )
         caminho_sql.write_text(cabecalho + res_bloco.sql_gerado, encoding="utf-8")
