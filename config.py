@@ -15,7 +15,7 @@ PROMPT_FILE = BASE_DIR / "prompt_sistema.txt"
 
 # ─── Modelo da API ─────────────────────────────────────────────────────────────
 # Modelo principal (maior qualidade)
-MODELO_PRINCIPAL = "claude-sonnet-4-5-20250514"
+MODELO_PRINCIPAL = "claude-sonnet-4-6"
 
 # Modelo alternativo (menor custo para lotes grandes)
 MODELO_FALLBACK  = "claude-haiku-4-5-20251001"
@@ -51,7 +51,7 @@ PAGINAS_POR_BLOCO_VISAO = 8
 
 # ─── Preços para estimativa de custo (USD por 1 milhão de tokens) ──────────────
 PRECOS = {
-    "claude-sonnet-4-5-20250514": {
+    "claude-sonnet-4-6": {
         "input":          3.00,
         "output":        15.00,
         "cache_write":    3.75,   # 25% a mais que input normal
