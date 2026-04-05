@@ -7,11 +7,29 @@ import os
 from pathlib import Path
 
 # ─── Diretórios ────────────────────────────────────────────────────────────────
-BASE_DIR    = Path(__file__).parent
-PDF_DIR     = BASE_DIR / "pdfs"
-OUTPUT_DIR  = BASE_DIR / "output"
-LOG_DIR     = BASE_DIR / "logs"
+import sys as _sys
+
+# Na Vercel (serverless), apenas /tmp é gravável. Localmente usa a pasta do projeto.
+_IS_VERCEL = os.environ.get("VERCEL") == "1"
+
+if _IS_VERCEL:
+    BASE_DIR    = Path(__file__).parent
+    _TMP        = Path("/tmp")
+    PDF_DIR     = _TMP / "pdfs"
+    OUTPUT_DIR  = _TMP / "output"
+    LOG_DIR     = _TMP / "logs"
+else:
+    BASE_DIR    = Path(__file__).parent
+    PDF_DIR     = BASE_DIR / "pdfs"
+    OUTPUT_DIR  = BASE_DIR / "output"
+    LOG_DIR     = BASE_DIR / "logs"
+
 PROMPT_FILE = BASE_DIR / "prompt_sistema.txt"
+
+# Garantir que os diretórios existem
+PDF_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # ─── Modelo da API ─────────────────────────────────────────────────────────────
 # Modelo principal (maior qualidade)

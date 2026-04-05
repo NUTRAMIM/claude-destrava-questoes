@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, jsonify, Response, send_file
 import subprocess
+import sys
 import os
 import json
 from pathlib import Path
@@ -14,7 +15,6 @@ app.secret_key = 'questoes-auto-2024'
 BASE_DIR = Path(__file__).parent
 PDF_DIR = BASE_DIR / "pdfs"
 OUTPUT_DIR = BASE_DIR / "output"
-VENV_PYTHON = BASE_DIR / "venv" / "Scripts" / "python.exe"
 
 _config = {
     "api_key": os.environ.get("ANTHROPIC_API_KEY", ""),
@@ -82,7 +82,7 @@ def process():
         env['PYTHONUNBUFFERED'] = '1'
         env['PYTHONIOENCODING'] = 'utf-8'
 
-        cmd = [str(VENV_PYTHON), '-u', str(BASE_DIR / 'processar_questoes.py'), '--modelo', modelo]
+        cmd = [sys.executable, '-u', str(BASE_DIR / 'processar_questoes.py'), '--modelo', modelo]
         if pdf:
             cmd += ['--pdf', pdf]
 
